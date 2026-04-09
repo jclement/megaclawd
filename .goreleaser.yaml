@@ -1,0 +1,71 @@
+version: 2
+project_name: megaclawd
+
+before:
+  hooks:
+    - go mod tidy
+    - go test ./...
+
+builds:
+  - main: ./cmd/megaclawd
+    binary: megaclawd
+    env: [CGO_ENABLED=0]
+    goos: [linux, darwin, windows]
+    goarch: [amd64, arm64]
+    ldflags:
+      - -s -w -X main.version={{.Version}}
+
+archives:
+  - name_template: "{{ .ProjectName }}_{{ .Os }}_{{ .Arch }}"
+    files:
+      - LICENSE*
+      - README*
+    formats:
+      - tar.gz
+    format_overrides:
+      - goos: windows
+        formats:
+          - zip
+
+signs:
+  - cmd: cosign
+    artifacts: checksum
+    signature: "${artifact}.bundle"
+    args:
+      - "sign-blob"
+      - "--yes"
+      - "--bundle=${signature}"
+      - "${artifact}"
+
+brews:
+  - repository:
+      owner: jclement
+      name: homebrew-tap
+      token: "{{ .Env.HOMEBREW_TAP_TOKEN }}"
+    homepage: "https://github.com/jclement/megaclawd"
+    description: "Sandboxed Claude Code development environments"
+    license: "MIT"
+    install: |
+      bin.install "megaclawd"
+    test: |
+      system bin/"megaclawd", "--version"
+    dependencies:
+      - name: docker
+        type: optional
+
+changelog:
+  sort: asc
+  filters:
+    exclude: ["^docs:", "^test:", "^ci:", "^chore:"]
+
+release:
+  prerelease: auto
+  footer: |
+    ## Install
+
+    ```bash
+    # macOS/Linux
+    brew install jclement/tap/megaclawd
+
+    # Or download from the assets below
+    ```
