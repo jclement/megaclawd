@@ -3,7 +3,6 @@
 package main
 
 import (
-	"bufio"
 	"fmt"
 	"math/rand"
 	"os"
@@ -189,25 +188,29 @@ func runStart(cmd *cobra.Command, args []string, w *ui.Writer) error {
 	w.Banner()
 
 	// ── Check for existing session in this directory ───────────────
+	// If session-altering flags are passed, always create a fresh session
+	shellMode, _ := cmd.Flags().GetBool("shell")
+	unhinged, _ := cmd.Flags().GetBool("unhinged")
+	sexy, _ := cmd.Flags().GetBool("sexy")
+	resumeID, _ := cmd.Flags().GetString("resume")
+	prompt, _ := cmd.Flags().GetString("prompt")
+	rebuild, _ := cmd.Flags().GetBool("rebuild")
+	freshSession := shellMode || unhinged || sexy || resumeID != "" || prompt != "" || rebuild
+
 	existing := docker.FindSessionForProject(projectDir)
-	if existing != "" {
-		w.Warn(fmt.Sprintf("Existing session found for this directory: %s%s%s", ui.Bold, existing, ui.Reset))
-		w.Blank()
-		if w.IsTTY() {
-			fmt.Fprintf(os.Stderr, "  %sAttach to existing session? [Y/n]%s ", ui.Cyan, ui.Reset)
-			reader := bufio.NewReader(os.Stdin)
-			answer, _ := reader.ReadString('\n')
-			answer = strings.TrimSpace(strings.ToLower(answer))
-			if answer == "" || answer == "y" || answer == "yes" {
-				w.Blank()
-				w.Info("Attaching to existing session...")
-				w.Separator()
-				return docker.Attach(existing)
-			}
-			// User said no — destroy old and create new
-			w.Info("Destroying old session...")
-			docker.DestroySession(existing)
+	if existing != nil {
+		if existing.State == "running" && !freshSession {
+			w.Info("Attaching to existing session: " + existing.Name)
+			w.Separator()
+			return docker.AttachAndWait(existing.Name)
 		}
+		// Destroy old session — either stopped, or new flags require fresh start
+		if existing.State == "running" {
+			w.Info("Replacing session with new flags: " + existing.Name)
+		} else {
+			w.Info("Removing stopped session: " + existing.Name)
+		}
+		docker.DestroySession(existing.Name)
 	}
 
 	// ── Preflight ──────────────────────────────────────────────────
@@ -221,7 +224,6 @@ func runStart(cmd *cobra.Command, args []string, w *ui.Writer) error {
 	// ── Build / check image ────────────────────────────────────────
 	w.Blank()
 	arch, _ := cmd.Flags().GetString("arch")
-	rebuild, _ := cmd.Flags().GetBool("rebuild")
 
 	if rebuild {
 		w.Step("Full rebuild")
@@ -278,27 +280,18 @@ func runStart(cmd *cobra.Command, args []string, w *ui.Writer) error {
 		w.Warn("You'll need to authenticate Claude Code once")
 	}
 
-	// ── Personality flags ──────────────────────────────────────────
-	unhinged, _ := cmd.Flags().GetBool("unhinged")
-	sexy, _ := cmd.Flags().GetBool("sexy")
+	// ── System prompt ─────────────────────────────────────────────
+	// Always use the default megaclawd prompt (mise discovery, personality, etc.)
+	// Project-specific instructions in .megaclawd/CLAUDE.md are read by Claude at runtime.
+	systemPrompt := config.DefaultSystemPrompt()
 
-	// ── Flags ─────────────────────────────────────────────────────
-	shellMode, _ := cmd.Flags().GetBool("shell")
-	resumeID, _ := cmd.Flags().GetString("resume")
-	prompt, _ := cmd.Flags().GetString("prompt")
-
-	// ── Load and compose system prompt ─────────────────────────────
-	systemPrompt := config.LoadSystemPrompt(projectDir)
-	if systemPrompt == "" {
-		systemPrompt = config.DefaultSystemPrompt()
-	}
-
-	// Append personality modifiers
+	// Personality is passed as a separate env var (MEGA_PERSONALITY)
+	personality := ""
 	if unhinged {
-		systemPrompt += "\n" + unhingedPrompt()
+		personality = unhingedPrompt()
 	}
 	if sexy {
-		systemPrompt += "\n" + sexyPrompt()
+		personality = sexyPrompt()
 	}
 
 	// ── Generate session name ──────────────────────────────────────
@@ -337,6 +330,7 @@ func runStart(cmd *cobra.Command, args []string, w *ui.Writer) error {
 		Arch:         arch,
 		Prompt:       prompt,
 		SystemPrompt: systemPrompt,
+		Personality:  personality,
 		ResumeID:     resumeID,
 		ShellMode:    shellMode,
 		MiseTools:    cfg.MiseTools,
@@ -387,10 +381,9 @@ func runList(w *ui.Writer) error {
 
 func runAttach(args []string, w *ui.Writer) error {
 	if len(args) > 0 {
-		return docker.Attach(args[0])
+		return docker.AttachAndWait(args[0])
 	}
 
-	// Interactive picker
 	sessions, err := docker.ListSessions()
 	if err != nil {
 		return err
@@ -400,50 +393,15 @@ func runAttach(args []string, w *ui.Writer) error {
 		return fmt.Errorf("no sessions found")
 	}
 
-	w.Banner()
-	w.Step("Select a session to attach to:")
-	w.Blank()
-
-	for i, s := range sessions {
-		stateColor := ui.Green
-		if s.State != "running" {
-			stateColor = ui.Yellow
+	name, err := pickSession("Select a session to attach to", sessions)
+	if err != nil {
+		if err == ui.ErrPickerCancelled {
+			return nil
 		}
-		fmt.Fprintf(os.Stderr, "  %s%d)%s %s%-30s%s %s%s%s  %s%s%s\n",
-			ui.Cyan, i+1, ui.Reset,
-			ui.Bold, s.Name, ui.Reset,
-			stateColor, s.State, ui.Reset,
-			ui.Dim, s.ProjectDir, ui.Reset,
-		)
+		return err
 	}
 
-	w.Blank()
-	fmt.Fprintf(os.Stderr, "  %s▸%s ", ui.Cyan, ui.Reset)
-
-	reader := bufio.NewReader(os.Stdin)
-	input, _ := reader.ReadString('\n')
-	input = strings.TrimSpace(input)
-
-	// Try as number first
-	idx := 0
-	if _, err := fmt.Sscanf(input, "%d", &idx); err == nil && idx >= 1 && idx <= len(sessions) {
-		w.Blank()
-		w.Info(fmt.Sprintf("Attaching to %s%s%s...", ui.Bold, sessions[idx-1].Name, ui.Reset))
-		w.Separator()
-		return docker.Attach(sessions[idx-1].Name)
-	}
-
-	// Try as name
-	for _, s := range sessions {
-		if s.Name == input {
-			w.Blank()
-			w.Info(fmt.Sprintf("Attaching to %s%s%s...", ui.Bold, s.Name, ui.Reset))
-			w.Separator()
-			return docker.Attach(s.Name)
-		}
-	}
-
-	return fmt.Errorf("invalid selection: %s", input)
+	return docker.AttachAndWait(name)
 }
 
 // ── destroy ──────────────────────────────────────────────────────────────
@@ -460,7 +418,6 @@ func runDestroy(args []string, w *ui.Writer) error {
 		return nil
 	}
 
-	// Interactive picker
 	sessions, err := docker.ListSessions()
 	if err != nil {
 		return err
@@ -470,50 +427,17 @@ func runDestroy(args []string, w *ui.Writer) error {
 		return fmt.Errorf("no sessions found")
 	}
 
+	name, err := pickSession("Select a session to destroy", sessions)
+	if err != nil {
+		if err == ui.ErrPickerCancelled {
+			return nil
+		}
+		return err
+	}
+
 	w.Banner()
-	w.Step("Select a session to destroy:")
-	w.Blank()
-
-	for i, s := range sessions {
-		stateColor := ui.Green
-		if s.State != "running" {
-			stateColor = ui.Yellow
-		}
-		fmt.Fprintf(os.Stderr, "  %s%d)%s %s%-30s%s %s%s%s  %s%s%s\n",
-			ui.Cyan, i+1, ui.Reset,
-			ui.Bold, s.Name, ui.Reset,
-			stateColor, s.State, ui.Reset,
-			ui.Dim, s.ProjectDir, ui.Reset,
-		)
-	}
-
-	w.Blank()
-	fmt.Fprintf(os.Stderr, "  %s▸%s ", ui.Cyan, ui.Reset)
-
-	reader := bufio.NewReader(os.Stdin)
-	input, _ := reader.ReadString('\n')
-	input = strings.TrimSpace(input)
-
-	idx := 0
-	var target string
-	if _, err := fmt.Sscanf(input, "%d", &idx); err == nil && idx >= 1 && idx <= len(sessions) {
-		target = sessions[idx-1].Name
-	} else {
-		for _, s := range sessions {
-			if s.Name == input {
-				target = s.Name
-				break
-			}
-		}
-	}
-
-	if target == "" {
-		return fmt.Errorf("invalid selection: %s", input)
-	}
-
-	w.Blank()
-	w.Info(fmt.Sprintf("Destroying %s%s%s...", ui.Bold, target, ui.Reset))
-	if err := docker.DestroySession(target); err != nil {
+	w.Info(fmt.Sprintf("Destroying %s%s%s...", ui.Bold, name, ui.Reset))
+	if err := docker.DestroySession(name); err != nil {
 		return fmt.Errorf("destroying session: %w", err)
 	}
 	w.Success("Session destroyed")
@@ -580,16 +504,22 @@ func runUsage(w *ui.Writer) error {
 		return fmt.Errorf("docker is not available")
 	}
 
-	status, _, _ := docker.Inspect(cfg)
-	if status == docker.StatusMissing {
-		return fmt.Errorf("no megaclawd image found — run a session first")
-	}
-
 	if !docker.VolumeExists(cfg) {
 		return fmt.Errorf("no home volume found — no sessions to report")
 	}
 
-	return docker.RunUsage(cfg)
+	sessions, err := docker.ExtractUsageFromVolume(cfg)
+	if err != nil {
+		return err
+	}
+
+	if len(sessions) == 0 {
+		w.Info("No session data found")
+		return nil
+	}
+
+	ui.RenderDashboard(sessions)
+	return nil
 }
 
 // ── doctor ───────────────────────────────────────────────────────────────
@@ -632,6 +562,17 @@ func runDoctor(w *ui.Writer) error {
 		}
 	}
 	w.Info(fmt.Sprintf("Sessions: %d total, %d running", len(sessions), running))
+
+	if running > 0 {
+		stats := docker.GetSessionStats(sessions)
+		if len(stats) > 0 {
+			memParts := []string{}
+			for name, mem := range stats {
+				memParts = append(memParts, fmt.Sprintf("%s: %s", name, mem))
+			}
+			w.Info(fmt.Sprintf("Memory: %s", strings.Join(memParts, ", ")))
+		}
+	}
 
 	w.Blank()
 	return nil
@@ -764,6 +705,21 @@ func generateSessionName(projectName string) string {
 	}
 
 	return fmt.Sprintf("mc-%s-%s-%s", safe, adj, noun)
+}
+
+// pickSession builds SessionItems with memory stats and runs the Bubble Tea picker.
+func pickSession(title string, sessions []docker.Session) (string, error) {
+	stats := docker.GetSessionStats(sessions)
+	items := make([]ui.SessionItem, len(sessions))
+	for i, s := range sessions {
+		items[i] = ui.SessionItem{
+			Name:       s.Name,
+			State:      s.State,
+			ProjectDir: s.ProjectDir,
+			Memory:     stats[s.Name],
+		}
+	}
+	return ui.PickSession(title, items)
 }
 
 func unhingedPrompt() string {

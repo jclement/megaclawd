@@ -2,11 +2,14 @@
 package updater
 
 import (
+	"archive/tar"
+	"compress/gzip"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
 	"os"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"time"
@@ -109,13 +112,19 @@ func SelfUpdate(result *CheckResult) error {
 		return fmt.Errorf("finding current binary: %w", err)
 	}
 
+	// Extract binary from tar.gz archive
+	binaryData, err := extractFromTarGz(limited)
+	if err != nil {
+		return fmt.Errorf("extracting update: %w", err)
+	}
+
 	tmpFile, err := os.CreateTemp(os.TempDir(), "megaclawd-update-*")
 	if err != nil {
 		return fmt.Errorf("creating temp file: %w", err)
 	}
 	defer os.Remove(tmpFile.Name())
 
-	if _, err := io.Copy(tmpFile, limited); err != nil {
+	if _, err := tmpFile.Write(binaryData); err != nil {
 		tmpFile.Close()
 		return fmt.Errorf("writing update: %w", err)
 	}
@@ -130,6 +139,41 @@ func SelfUpdate(result *CheckResult) error {
 	}
 
 	return nil
+}
+
+// extractFromTarGz extracts the megaclawd binary from a tar.gz archive.
+func extractFromTarGz(r io.Reader) ([]byte, error) {
+	gz, err := gzip.NewReader(r)
+	if err != nil {
+		return nil, fmt.Errorf("opening gzip: %w", err)
+	}
+	defer gz.Close()
+
+	binaryName := "megaclawd"
+	if runtime.GOOS == "windows" {
+		binaryName = "megaclawd.exe"
+	}
+
+	tr := tar.NewReader(gz)
+	for {
+		header, err := tr.Next()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return nil, fmt.Errorf("reading tar: %w", err)
+		}
+
+		if header.Typeflag == tar.TypeReg && filepath.Base(header.Name) == binaryName {
+			data, err := io.ReadAll(tr)
+			if err != nil {
+				return nil, fmt.Errorf("reading binary from archive: %w", err)
+			}
+			return data, nil
+		}
+	}
+
+	return nil, fmt.Errorf("%s binary not found in archive", binaryName)
 }
 
 func platformAssetName() string {

@@ -114,69 +114,6 @@ print_cost_summary() {
     echo ""
 }
 
-# ── Usage mode (read-only, no user setup needed) ────────────────────────────
-if [[ "${1:-}" == "--usage" ]]; then
-    CLAUDE_DIR="$HOME_DIR/.claude"
-    if [[ ! -d "$CLAUDE_DIR" ]]; then
-        echo -e "\033[1;31m  ✖ No Claude data found\033[0m"
-        exit 1
-    fi
-
-    echo ""
-    echo -e "\033[1;35m  ⚡ MEGACLAWD USAGE REPORT\033[0m"
-
-    SESSION_COUNT=0
-    GRAND_INPUT=0 GRAND_CW=0 GRAND_CR=0 GRAND_OUT=0 GRAND_COST=0
-    ALL_MODEL_LINES=""
-
-    for session_file in "$CLAUDE_DIR"/projects/*/[0-9a-f]*.jsonl; do
-        [[ -f "$session_file" ]] || continue
-        SESSION_COUNT=$((SESSION_COUNT + 1))
-
-        session_id=$(basename "$session_file" .jsonl)
-        session_dir=$(dirname "$session_file")/${session_id}
-
-        files=("$session_file")
-        if [[ -d "${session_dir}/subagents" ]]; then
-            for sf in "${session_dir}/subagents"/*.jsonl; do
-                [[ -f "$sf" ]] && files+=("$sf")
-            done
-        fi
-
-        cost_output="$(calc_cost "${files[@]}")"
-        total_line=$(echo "$cost_output" | grep "^total " || echo "total 0 0 0 0 0.00")
-        read -r _ s_in s_cw s_cr s_out s_cost <<< "$total_line"
-
-        ts=$(jq -r 'select(.type == "user") | .timestamp' "$session_file" 2>/dev/null | head -1)
-        first_msg=$(jq -r 'select(.type == "user" and .message.role == "user") | .message.content' "$session_file" 2>/dev/null | head -c 60 | head -1)
-        [[ ${#first_msg} -ge 59 ]] && first_msg="${first_msg}..."
-
-        date_str="${ts:0:10} ${ts:11:5}"
-        s_cost_fmt=$(printf "%.2f" "${s_cost:-0}")
-        printf "\033[0;37m  %s\033[0m  \033[1;32m\$%-8s\033[0m  \033[0;37m%s\033[0m\n" "$date_str" "$s_cost_fmt" "$first_msg"
-
-        GRAND_INPUT=$((GRAND_INPUT + ${s_in%%.*}))
-        GRAND_CW=$((GRAND_CW + ${s_cw%%.*}))
-        GRAND_CR=$((GRAND_CR + ${s_cr%%.*}))
-        GRAND_OUT=$((GRAND_OUT + ${s_out%%.*}))
-        GRAND_COST=$(echo "$GRAND_COST + ${s_cost:-0}" | bc -l)
-        ALL_MODEL_LINES+=$(echo "$cost_output" | grep -v "^total ")$'\n'
-    done
-
-    GRAND_COST_OUTPUT=$(echo "$ALL_MODEL_LINES" | awk '
-        NF >= 6 { in_t[$1]+=$2; cw[$1]+=$3; cr[$1]+=$4; out[$1]+=$5; cost[$1]+=$6 }
-        END {
-            for (t in cost) printf "%s %d %d %d %d %.6f\n", t, in_t[t], cw[t], cr[t], out[t], cost[t]
-            tin=0; tcw=0; tcr=0; tout=0; tcost=0
-            for (t in cost) { tin+=in_t[t]; tcw+=cw[t]; tcr+=cr[t]; tout+=out[t]; tcost+=cost[t] }
-            printf "total %d %d %d %d %.6f\n", tin, tcw, tcr, tout, tcost
-        }')
-    echo ""
-    echo -e "\033[0;37m  ── $SESSION_COUNT session(s) ──\033[0m"
-    print_cost_summary "All Sessions Total" "$GRAND_COST_OUTPUT"
-    exit 0
-fi
-
 # ── Create group & user matching host IDs ────────────────────────────────
 EXISTING_USER=$(getent passwd "$DEV_UID" | cut -d: -f1 || true)
 if [[ -n "$EXISTING_USER" && "$EXISTING_USER" != "$DEV_USER" ]]; then
@@ -228,16 +165,27 @@ if [[ ! -x "$CLAUDE_BIN" ]]; then
     echo ""
 fi
 
-# ── Ensure claude + mise in bashrc ───────────────────────────────────────
+# ── Ensure claude + mise in bashrc and profile ───────────────────────────
 BASHRC="$HOME_DIR/.bashrc"
-MEGACLAWD_MARKER='# --- megaclawd-env ---'
+MEGACLAWD_MARKER='# --- megaclawd-env-v2 ---'
 if ! grep -qF "$MEGACLAWD_MARKER" "$BASHRC" 2>/dev/null; then
     {
         echo "$MEGACLAWD_MARKER"
-        echo 'export PATH="$HOME/.local/bin:$PATH"'
+        echo 'export PATH="$HOME/.local/share/mise/shims:$HOME/.local/bin:$PATH"'
         echo 'eval "$($HOME/.local/bin/mise activate bash)"'
     } >> "$BASHRC"
     chown "$DEV_UID:$DEV_GID" "$BASHRC"
+fi
+
+# Also write to .profile so non-interactive shells (e.g. Claude Code's Bash tool) get mise
+PROFILE="$HOME_DIR/.profile"
+PROFILE_MARKER='# --- megaclawd-profile-v1 ---'
+if ! grep -qF "$PROFILE_MARKER" "$PROFILE" 2>/dev/null; then
+    {
+        echo "$PROFILE_MARKER"
+        echo 'export PATH="$HOME/.local/share/mise/shims:$HOME/.local/bin:$PATH"'
+    } >> "$PROFILE"
+    chown "$DEV_UID:$DEV_GID" "$PROFILE"
 fi
 
 # ── Fix workspace ownership ─────────────────────────────────────────────
@@ -267,80 +215,37 @@ if [[ -n "$SETUP_CMD" ]]; then
     su - "$DEV_USER" -c "cd /workspace && ${SETUP_CMD}true"
 fi
 
-# ── Capture installed mise tools for Claude context ──────────────────────
-MISE_TOOL_LIST=""
-MISE_TASK_LIST=""
-if [[ -f /workspace/.mise.toml ]] || [[ -f /workspace/.tool-versions ]] || [[ -f /workspace/mise.toml ]]; then
-    MISE_TOOL_LIST=$(su - "$DEV_USER" -c "cd /workspace && $MISE_BIN ls --current 2>/dev/null" || true)
-    MISE_TASK_LIST=$(su - "$DEV_USER" -c "cd /workspace && $MISE_BIN tasks ls 2>/dev/null" || true)
-    if [[ -n "$MISE_TOOL_LIST" ]]; then
-        echo -e "\033[1;35m▸\033[0m Mise tools installed:"
-        echo "$MISE_TOOL_LIST" | while IFS= read -r line; do
-            [[ -n "$line" ]] && echo -e "  \033[0;37m$line\033[0m"
-        done
-    fi
-    if [[ -n "$MISE_TASK_LIST" ]]; then
-        echo -e "\033[1;35m▸\033[0m Mise tasks available:"
-        echo "$MISE_TASK_LIST" | while IFS= read -r line; do
-            [[ -n "$line" ]] && echo -e "  \033[0;37m$line\033[0m"
-        done
-    fi
-fi
 
 # ── Drop privileges and launch ───────────────────────────────────────────
 export HOME="$HOME_DIR" USER="$DEV_USER" LOGNAME="$DEV_USER"
+export PATH="$HOME_DIR/.local/share/mise/shims:$HOME_DIR/.local/bin:$PATH"
 
 # ── Parse entrypoint args ───────────────────────────────────────────────
 SHELL_MODE=false
 RESUME_ID=""
+PROMPT=""
 for arg in "$@"; do
     case "$arg" in
         --shell)    SHELL_MODE=true ;;
         --resume)   :;; # next arg is the ID
-        --usage)    :;; # handled above
+        --prompt)   :;; # next arg is the prompt
         *)
-            if [[ "${PREV_ARG:-}" == "--resume" ]]; then
-                RESUME_ID="$arg"
-            fi
+            case "${PREV_ARG:-}" in
+                --resume)  RESUME_ID="$arg" ;;
+                --prompt)  PROMPT="$arg" ;;
+            esac
             ;;
     esac
     PREV_ARG="$arg"
 done
-RESUME_ID="${RESUME_ID:-${MEGA_RESUME:-}}"
 
 if $SHELL_MODE; then
     exec setpriv --reuid="$DEV_UID" --regid="$DEV_GID" --init-groups bash --login
 else
-    # ── Write CLAUDE.md with system prompt ───────────────────────────────
+    # ── Write ~/.claude/CLAUDE.md from env var ──────────────────────────
     mkdir -p "$HOME_DIR/.claude"
-
     if [[ -n "${MEGA_SYSTEM_PROMPT:-}" ]]; then
-        echo "$MEGA_SYSTEM_PROMPT" > "$HOME_DIR/.claude/CLAUDE.md"
-    fi
-
-    # Append mise tool/task info so Claude knows what's available
-    if [[ -n "$MISE_TOOL_LIST" || -n "$MISE_TASK_LIST" ]]; then
-        {
-            echo ""
-            echo "## Installed Tools (via mise)"
-            echo ""
-            if [[ -n "$MISE_TOOL_LIST" ]]; then
-                echo "The following tools are installed and on your PATH:"
-                echo '```'
-                echo "$MISE_TOOL_LIST"
-                echo '```'
-                echo ""
-            fi
-            if [[ -n "$MISE_TASK_LIST" ]]; then
-                echo "Available mise tasks (run with \`mise run <task>\`):"
-                echo '```'
-                echo "$MISE_TASK_LIST"
-                echo '```'
-                echo ""
-            fi
-            echo "**IMPORTANT:** Always prefer using these mise-provided tools for building, testing, linting, and formatting."
-            echo "Run \`mise ls\` to see versions. Run \`mise tasks\` to see available tasks."
-        } >> "$HOME_DIR/.claude/CLAUDE.md"
+        printf '%s\n' "$MEGA_SYSTEM_PROMPT" > "$HOME_DIR/.claude/CLAUDE.md"
     fi
     chown -R "$DEV_UID:$DEV_GID" "$HOME_DIR/.claude"
 
@@ -349,8 +254,8 @@ else
     if [[ -n "$RESUME_ID" ]]; then
         CLAUDE_ARGS="$CLAUDE_ARGS --resume $RESUME_ID"
     fi
-    if [[ -n "${MEGA_PROMPT:-}" ]]; then
-        CLAUDE_ARGS="$CLAUDE_ARGS -p $(printf '%q' "$MEGA_PROMPT")"
+    if [[ -n "$PROMPT" ]]; then
+        CLAUDE_ARGS="$CLAUDE_ARGS -p $(printf '%q' "$PROMPT")"
     fi
 
     echo -e "\033[1;35m▸\033[0m Launching Claude Code \033[0;37m(skip-permissions)\033[0m"
@@ -437,6 +342,14 @@ TMUX_EOF
         tmux new-session -s megaclawd -n claude \
         "cd /workspace && $CLAUDE_BIN $CLAUDE_ARGS"
     CLAUDE_EXIT=$?
+
+    # Keep the container alive while the tmux server still has sessions.
+    # With detached docker (-dit), users attach via "docker exec ... tmux attach".
+    # When they detach, the exec exits but tmux keeps running here.
+    while setpriv --reuid="$DEV_UID" --regid="$DEV_GID" --init-groups \
+        tmux has-session -t megaclawd 2>/dev/null; do
+        sleep 1
+    done
     set -e
 
     # ── Session cost summary ────────────────────────────────────────────────
@@ -454,6 +367,14 @@ TMUX_EOF
         if [[ "$total_cost" != "0.00" && "$total_cost" != "0" ]]; then
             print_cost_summary "Session Cost" "$cost_output"
         fi
+
+        # Write metadata sidecar for each JSONL so usage can identify the session
+        for f in "${SESSION_FILES[@]}"; do
+            meta="${f%.jsonl}.meta.json"
+            printf '{"session":"%s","project":"%s"}\n' \
+                "${MEGA_SESSION:-}" "${MEGA_PROJECT_DIR:-}" > "$meta"
+            chown "$DEV_UID:$DEV_GID" "$meta"
+        done
     fi
 
     exit $CLAUDE_EXIT

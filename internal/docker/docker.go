@@ -13,6 +13,7 @@ import (
 	"os/exec"
 	"runtime"
 	"strings"
+	"time"
 
 	"github.com/jclement/megaclawd/internal/config"
 )
@@ -196,6 +197,7 @@ type StartOptions struct {
 	Arch         string // GOARCH value like "amd64" or "arm64"
 	Prompt       string
 	SystemPrompt string
+	Personality  string // Optional personality prompt (sexy/unhinged), passed as MEGA_PERSONALITY env var
 	ResumeID     string
 	ShellMode    bool
 	MiseTools    []string
@@ -203,7 +205,8 @@ type StartOptions struct {
 }
 
 // Start creates and starts a new megaclawd session container.
-// The container persists until explicitly destroyed.
+// Claude mode runs detached (-dit) so tmux detach keeps the container alive;
+// shell mode runs interactively (-it) for a direct bash session.
 func Start(opts StartOptions) error {
 	imageName := opts.Config.Image + ":" + opts.Config.Tag
 
@@ -211,55 +214,43 @@ func Start(opts StartOptions) error {
 	// We pass UID/GID as 1000 on non-Linux and let the entrypoint handle user creation.
 	// On Linux, we use the actual UID/GID. On Mac/Windows, Docker Desktop maps these.
 	uid, gid, username := getHostUserInfo()
-
-	// Create a per-session CLAUDE.md file on the host. This gets bind-mounted over
-	// ~/.claude/CLAUDE.md inside the container, so each session gets its own copy
-	// while the rest of ~/.claude/ (auth, settings) stays shared via the home volume.
-	sessionDir, err := os.MkdirTemp("", "megaclawd-session-*")
-	if err != nil {
-		return fmt.Errorf("creating session temp dir: %w", err)
-	}
-	defer os.RemoveAll(sessionDir)
-
-	claudeMdPath := sessionDir + "/CLAUDE.md"
-	if opts.SystemPrompt != "" {
-		if err := os.WriteFile(claudeMdPath, []byte(opts.SystemPrompt+"\n"), 0644); err != nil {
-			return fmt.Errorf("writing session CLAUDE.md: %w", err)
-		}
-	} else {
-		if err := os.WriteFile(claudeMdPath, []byte(""), 0644); err != nil {
-			return fmt.Errorf("writing session CLAUDE.md: %w", err)
-		}
-	}
-
 	homeDir := "/home/" + username
 	platform := "linux/" + opts.Arch
+
+	// Shell mode: direct interactive. Claude mode: detached with tty so the
+	// container stays alive when the user detaches from tmux.
+	runFlag := "-dit"
+	if opts.ShellMode {
+		runFlag = "-it"
+	}
+
 	dockerArgs := []string{
-		"run", "-it",
+		"run", runFlag,
 		"--platform", platform,
 		"--name", opts.SessionName,
 		"-v", opts.ProjectDir + ":/workspace",
 		"-v", opts.Config.HomeVolume + ":" + homeDir,
-		"-v", claudeMdPath + ":" + homeDir + "/.claude/CLAUDE.md",
 		"-e", "DEV_UID=" + uid,
 		"-e", "DEV_GID=" + gid,
 		"-e", "DEV_USER=" + username,
 		"-e", "TERM=" + getEnvDefault("TERM", "xterm-256color"),
 		"-e", "LANG=en_US.UTF-8",
+		"-e", "MEGA_SESSION=" + opts.SessionName,
+		"-e", "MEGA_PROJECT_DIR=" + opts.ProjectDir,
+		"-e", "PATH=" + homeDir + "/.local/share/mise/shims:" + homeDir + "/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
 		"--hostname", "megaclawd",
 		"--label", SessionLabel + "=true",
 		"--label", ProjectLabel + "=" + opts.ProjectDir,
 	}
 
-	if opts.Prompt != "" {
-		dockerArgs = append(dockerArgs, "-e", "MEGA_PROMPT="+opts.Prompt)
-	}
+	// System prompt and personality passed as env vars — entrypoint writes to ~/.claude/CLAUDE.md
 	if opts.SystemPrompt != "" {
 		dockerArgs = append(dockerArgs, "-e", "MEGA_SYSTEM_PROMPT="+opts.SystemPrompt)
 	}
-	if opts.ResumeID != "" {
-		dockerArgs = append(dockerArgs, "-e", "MEGA_RESUME="+opts.ResumeID)
+	if opts.Personality != "" {
+		dockerArgs = append(dockerArgs, "-e", "MEGA_PERSONALITY="+opts.Personality)
 	}
+
 	if len(opts.MiseTools) > 0 {
 		dockerArgs = append(dockerArgs, "-e", "MEGA_MISE_TOOLS="+strings.Join(opts.MiseTools, ","))
 	}
@@ -279,34 +270,89 @@ func Start(opts StartOptions) error {
 
 	dockerArgs = append(dockerArgs, imageName)
 
+	// Entrypoint arguments (after image name)
 	if opts.ShellMode {
 		dockerArgs = append(dockerArgs, "--shell")
 	}
+	if opts.ResumeID != "" {
+		dockerArgs = append(dockerArgs, "--resume", opts.ResumeID)
+	}
+	if opts.Prompt != "" {
+		dockerArgs = append(dockerArgs, "--prompt", opts.Prompt)
+	}
 
+	// Shell mode: direct interactive session, blocks until shell exits
+	if opts.ShellMode {
+		cmd := exec.Command("docker", dockerArgs...)
+		cmd.Stdin = os.Stdin
+		cmd.Stdout = os.Stdout
+		cmd.Stderr = os.Stderr
+		return cmd.Run()
+	}
+
+	// ── Claude mode: detached container with tmux ─────────────────────
 	cmd := exec.Command("docker", dockerArgs...)
-	cmd.Stdin = os.Stdin
-	cmd.Stdout = os.Stdout
-	cmd.Stderr = os.Stderr
+	if out, err := cmd.CombinedOutput(); err != nil {
+		return fmt.Errorf("starting container: %w\n%s", err, string(out))
+	}
 
-	return cmd.Run()
+	// Stream container logs so the user sees bootstrap output (first run).
+	// Killed once tmux is ready and we switch to docker exec.
+	logsCmd := exec.Command("docker", "logs", "-f", opts.SessionName)
+	logsCmd.Stdout = os.Stderr
+	logsCmd.Stderr = os.Stderr
+	_ = logsCmd.Start()
+
+	// Poll until the tmux session exists inside the container
+	ready := false
+	for i := 0; i < 300; i++ {
+		check := exec.Command("docker", "exec", "-u", uid, opts.SessionName,
+			"tmux", "has-session", "-t", "megaclawd")
+		if check.Run() == nil {
+			ready = true
+			break
+		}
+		// Make sure container hasn't died during setup
+		inspect := exec.Command("docker", "inspect", "-f", "{{.State.Running}}", opts.SessionName)
+		iOut, err := inspect.Output()
+		if err != nil || strings.TrimSpace(string(iOut)) != "true" {
+			break
+		}
+		time.Sleep(time.Second)
+	}
+
+	// Stop log streaming
+	if logsCmd.Process != nil {
+		logsCmd.Process.Kill()
+		logsCmd.Wait()
+	}
+
+	if !ready {
+		// Dump recent logs for debugging
+		dump := exec.Command("docker", "logs", "--tail", "30", opts.SessionName)
+		dump.Stdout = os.Stderr
+		dump.Stderr = os.Stderr
+		dump.Run()
+		DestroySession(opts.SessionName)
+		return fmt.Errorf("session failed to start — check output above")
+	}
+
+	// Clear terminal artifacts from log streaming before switching to tmux
+	fmt.Fprint(os.Stderr, "\033[2J\033[H")
+
+	return AttachAndWait(opts.SessionName)
 }
 
-// Attach attaches to an existing running session.
+// Attach attaches to an existing running session's tmux.
 func Attach(sessionName string) error {
-	// First check if the container is running
 	cmd := exec.Command("docker", "inspect", "-f", "{{.State.Running}}", sessionName)
 	out, err := cmd.Output()
 	if err != nil {
 		return fmt.Errorf("session %q not found", sessionName)
 	}
 
-	running := strings.TrimSpace(string(out))
-	if running != "true" {
-		// Container exists but stopped — restart it
-		restartCmd := exec.Command("docker", "start", sessionName)
-		if err := restartCmd.Run(); err != nil {
-			return fmt.Errorf("failed to restart session: %w", err)
-		}
+	if strings.TrimSpace(string(out)) != "true" {
+		return fmt.Errorf("session %q is not running", sessionName)
 	}
 
 	// Must exec as the dev user since tmux runs under that UID
@@ -368,29 +414,29 @@ func ListSessions() ([]Session, error) {
 	return sessions, nil
 }
 
-// FindSessionForProject returns the name of any existing session for the given project dir.
-func FindSessionForProject(projectDir string) string {
+// FindSessionForProject returns any existing session for the given project dir, or nil.
+func FindSessionForProject(projectDir string) *Session {
 	sessions, err := ListSessions()
 	if err != nil {
-		return ""
+		return nil
 	}
 	for _, s := range sessions {
 		if s.ProjectDir == projectDir {
-			return s.Name
+			return &s
 		}
 	}
-	return ""
+	return nil
 }
 
 // DestroySession stops and removes a session container.
 func DestroySession(sessionName string) error {
-	// Stop if running
 	stopCmd := exec.Command("docker", "stop", sessionName)
-	stopCmd.Run() // ignore error (may already be stopped)
+	stopCmd.Run() // ignore error (may already be stopped/removed)
 
-	// Remove
 	rmCmd := exec.Command("docker", "rm", sessionName)
-	return rmCmd.Run()
+	rmCmd.Run() // ignore error (may already be removed by --rm)
+
+	return nil
 }
 
 // DestroyAllSessions stops and removes all megaclawd session containers.
@@ -409,22 +455,105 @@ func DestroyAllSessions() (int, error) {
 	return count, nil
 }
 
-// RunUsage runs the container in usage-report mode (read-only).
-func RunUsage(cfg *config.Config) error {
-	_, _, username := getHostUserInfo()
+// AttachAndWait attaches to a session's tmux and handles post-detach/exit cleanup.
+// After the user detaches or tmux exits, it determines what happened:
+//   - Container gone → already cleaned up
+//   - Container stopped → show final logs (cost summary), remove container
+//   - Container running, tmux dead → wait for container exit, show logs, remove
+//   - Container running, tmux alive → user detached, show reattach message
+func AttachAndWait(sessionName string) error {
+	if err := Attach(sessionName); err != nil {
+		// Container doesn't exist or isn't running — nothing to do
+		return nil
+	}
 
-	imageName := cfg.Image + ":" + cfg.Tag
-	cmd := exec.Command("docker",
-		"run", "--rm",
-		"-v", cfg.HomeVolume+":/home/"+username+":ro",
-		"-e", "DEV_USER="+username,
-		imageName,
-		"--usage",
-	)
-	cmd.Stdin = os.Stdin
-	cmd.Stdout = os.Stdout
-	cmd.Stderr = os.Stderr
-	return cmd.Run()
+	// Check if container still exists
+	inspectCmd := exec.Command("docker", "inspect", "-f", "{{.State.Running}}", sessionName)
+	iOut, err := inspectCmd.Output()
+	if err != nil {
+		// Container gone (already removed)
+		return nil
+	}
+
+	running := strings.TrimSpace(string(iOut)) == "true"
+
+	if !running {
+		// Container already stopped — show final logs (cost summary) and clean up
+		showFinalLogs(sessionName)
+		exec.Command("docker", "rm", sessionName).Run()
+		return nil
+	}
+
+	// Container is still running — check if tmux is alive
+	uid, _, _ := getHostUserInfo()
+	tmuxCheck := exec.Command("docker", "exec", "-u", uid, sessionName,
+		"tmux", "has-session", "-t", "megaclawd")
+	if tmuxCheck.Run() == nil {
+		// tmux is alive → user detached
+		fmt.Fprintf(os.Stderr, "\n  \033[1;35m▸\033[0m tmux detached — session \033[1;36m%s\033[0m still running\n", sessionName)
+		fmt.Fprintf(os.Stderr, "  \033[0;37m  Reattach: megaclawd attach\033[0m\n")
+		fmt.Fprintf(os.Stderr, "  \033[0;37m  Destroy:  megaclawd destroy\033[0m\n\n")
+		return nil
+	}
+
+	// tmux is dead but container is still running (entrypoint doing cost summary)
+	// Wait for the container to finish, then show logs and clean up
+	exec.Command("docker", "wait", sessionName).Run()
+	showFinalLogs(sessionName)
+	exec.Command("docker", "rm", sessionName).Run()
+	return nil
+}
+
+// showFinalLogs prints the last few lines of container logs (cost summary).
+func showFinalLogs(sessionName string) {
+	logsCmd := exec.Command("docker", "logs", "--tail", "30", sessionName)
+	logsCmd.Stdout = os.Stderr
+	logsCmd.Stderr = os.Stderr
+	logsCmd.Run()
+}
+
+// GetSessionStats returns memory usage for running session containers.
+// Returns a map of container name → memory usage string (e.g. "256MiB").
+// Non-critical: returns empty map on error.
+func GetSessionStats(sessions []Session) map[string]string {
+	stats := make(map[string]string)
+
+	var running []string
+	for _, s := range sessions {
+		if s.State == "running" {
+			running = append(running, s.Name)
+		}
+	}
+	if len(running) == 0 {
+		return stats
+	}
+
+	args := []string{"stats", "--no-stream", "--format", "{{.Name}}\t{{.MemUsage}}"}
+	args = append(args, running...)
+
+	cmd := exec.Command("docker", args...)
+	out, err := cmd.Output()
+	if err != nil {
+		return stats
+	}
+
+	for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
+		if line == "" {
+			continue
+		}
+		parts := strings.SplitN(line, "\t", 2)
+		if len(parts) != 2 {
+			continue
+		}
+		name := parts[0]
+		mem := parts[1]
+		// Extract just the used portion (before " / ")
+		if idx := strings.Index(mem, " / "); idx >= 0 {
+			mem = mem[:idx]
+		}
+		stats[name] = mem
+	}
+	return stats
 }
 
 func getEnvDefault(key, def string) string {

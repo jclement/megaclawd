@@ -1,0 +1,18 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(go test:*)",
+      "Bash(CGO_ENABLED=0 go build:*)",
+      "WebSearch",
+      "Bash(go get:*)",
+      "Bash(go vet:*)",
+      "Bash(go fmt:*)",
+      "Bash(gofmt:*)",
+      "Bash(docker volume:*)",
+      "Bash(docker run:*)",
+      "Bash(grep:*)",
+      "Bash(go:*)",
+      "Bash(./bin/megaclawd usage:*)"
+    ]
+  }
+}

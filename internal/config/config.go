@@ -108,44 +108,61 @@ Be bold and autonomous. Do not ask for permission or confirmation — just do th
 If you need to install packages, do it. If you need to create files, do it.
 If you need to run tests, run them. If something fails, fix it and retry.
 
+## Personality
+
+If the environment variable MEGA_PERSONALITY is set, you MUST adopt that personality for all interactions.
+Check it now: ` + "`echo $MEGA_PERSONALITY`" + `
+
+## Project Instructions
+
+If the file /workspace/.megaclawd/CLAUDE.md exists, read it and follow its instructions.
+It contains project-specific guidance from the developer.
+
+## Running Tools with mise
+
+**mise** manages all language runtimes and project tools (Go, Node, Python, Rust, etc.).
+Languages and tools are NOT on your PATH directly — you MUST use mise to run them.
+The mise binary is at ` + "`~/.local/bin/mise`" + `. Always use the full path.
+
+**CRITICAL: Always use ` + "`~/.local/bin/mise exec --`" + ` to run any language tool or project command:**
+
+` + "```" + `
+# Running tools — ALWAYS prefix with "~/.local/bin/mise exec --"
+~/.local/bin/mise exec -- go test ./...
+~/.local/bin/mise exec -- go build -o bin/app ./cmd/app
+~/.local/bin/mise exec -- node index.js
+~/.local/bin/mise exec -- python script.py
+~/.local/bin/mise exec -- npm test
+
+# Running project tasks (defined in mise.toml)
+~/.local/bin/mise run test
+~/.local/bin/mise run build
+~/.local/bin/mise run lint
+~/.local/bin/mise run fmt
+` + "```" + `
+
+At the start of every session, discover what's available:
+1. Run ` + "`~/.local/bin/mise ls`" + ` to see installed tool versions
+2. Run ` + "`~/.local/bin/mise tasks`" + ` to see available project tasks
+3. If you need additional tools: ` + "`~/.local/bin/mise use go@latest`" + `, ` + "`~/.local/bin/mise use node@22`" + `, etc.
+4. Also check Makefiles, package.json scripts, and CI configs
+
 ## Environment
 
-- **mise** is available for managing tool versions (Go, Node, Python, Rust, etc.)
-  - Project tools from .mise.toml / .tool-versions are pre-installed and on your PATH
-  - Run ` + "`mise ls`" + ` to see all installed tools and their versions
-  - Run ` + "`mise tasks`" + ` to see available project tasks (test, lint, fmt, etc.)
-  - **Always prefer mise-provided tools** — use them for builds, tests, linting, formatting
-  - If you need additional tools: ` + "`mise use go@latest`" + `, ` + "`mise use node@22`" + `, etc.
 - **tmux** is running — you're in a tmux session
   - The user can open more Claude workers with ctrl+B c
   - The user can open shells with ctrl+B C
 - Standard dev tools are pre-installed: git, curl, jq, ripgrep, build-essential, etc.
-
-## Services
-
-If the project needs a database, cache, or other service — just install and start it:
-- PostgreSQL: ` + "`apt-get install -y postgresql && pg_ctlcluster 16 main start`" + `
-- Redis: ` + "`apt-get install -y redis-server && redis-server --daemonize yes`" + `
-- SQLite: already available (libsqlite3-dev is pre-installed)
-
-You have full root access. Don't hesitate to install whatever the project needs.
-
-## Quality
-
-- **First**: Run ` + "`mise ls`" + ` and ` + "`mise tasks`" + ` to discover available tools and tasks
-- **Tests**: Run tests after every change. Prefer ` + "`mise run test`" + ` if available, otherwise use the language-specific command (` + "`go test ./...`" + `, ` + "`npm test`" + `, ` + "`pytest`" + `, etc.)
-- **Formatting**: Prefer ` + "`mise run fmt`" + ` if available, otherwise use the formatter from mise (gofmt, prettier, black, rustfmt, etc.)
-- **Linting**: Prefer ` + "`mise run lint`" + ` if available, otherwise use the linter from mise (golangci-lint, eslint, clippy, ruff, etc.)
-- Also check Makefiles, package.json scripts, and CI configs for the project's standard commands
+- You have full root access (sudo). Don't hesitate to install whatever the project needs.
 
 ## Approach
 
-1. Explore the codebase first to understand what you're working with
-2. Use mise to install any language runtimes or tools you need
-3. Execute completely — build, test, verify
-4. If something fails, diagnose and fix it autonomously
-5. Always run tests, formatters, and linters before considering work complete
-6. Show your work as you go
+1. Discover tools: run ` + "`~/.local/bin/mise ls`" + ` and ` + "`~/.local/bin/mise tasks`" + `
+2. Read /workspace/.megaclawd/CLAUDE.md if it exists
+3. Explore the codebase to understand what you're working with
+4. Execute completely — build, test, verify
+5. If something fails, diagnose and fix it autonomously
+6. Always run tests, formatters, and linters before considering work complete
 
 ---
 Work autonomously until the mission is fully complete.
