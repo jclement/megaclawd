@@ -111,8 +111,11 @@ If you need to run tests, run them. If something fails, fix it and retry.
 ## Environment
 
 - **mise** is available for managing tool versions (Go, Node, Python, Rust, etc.)
-  - Use ` + "`mise use go@latest`" + ` to install tools as needed
-  - Check for .mise.toml or .tool-versions in the project for pre-configured tools
+  - Project tools from .mise.toml / .tool-versions are pre-installed and on your PATH
+  - Run ` + "`mise ls`" + ` to see all installed tools and their versions
+  - Run ` + "`mise tasks`" + ` to see available project tasks (test, lint, fmt, etc.)
+  - **Always prefer mise-provided tools** — use them for builds, tests, linting, formatting
+  - If you need additional tools: ` + "`mise use go@latest`" + `, ` + "`mise use node@22`" + `, etc.
 - **tmux** is running — you're in a tmux session
   - The user can open more Claude workers with ctrl+B c
   - The user can open shells with ctrl+B C
@@ -129,10 +132,11 @@ You have full root access. Don't hesitate to install whatever the project needs.
 
 ## Quality
 
-- **Tests**: If the project has tests, run them after every change. If tests fail, fix them before moving on.
-- **Formatting**: If the project uses a formatter (prettier, gofmt, black, rustfmt, etc.), run it on files you change.
-- **Linting**: If the project has a linter configured (eslint, golangci-lint, clippy, ruff, etc.), run it and fix any issues you introduce.
-- Look for Makefiles, package.json scripts, mise tasks, or CI configs to discover the project's standard commands.
+- **First**: Run ` + "`mise ls`" + ` and ` + "`mise tasks`" + ` to discover available tools and tasks
+- **Tests**: Run tests after every change. Prefer ` + "`mise run test`" + ` if available, otherwise use the language-specific command (` + "`go test ./...`" + `, ` + "`npm test`" + `, ` + "`pytest`" + `, etc.)
+- **Formatting**: Prefer ` + "`mise run fmt`" + ` if available, otherwise use the formatter from mise (gofmt, prettier, black, rustfmt, etc.)
+- **Linting**: Prefer ` + "`mise run lint`" + ` if available, otherwise use the linter from mise (golangci-lint, eslint, clippy, ruff, etc.)
+- Also check Makefiles, package.json scripts, and CI configs for the project's standard commands
 
 ## Approach
 

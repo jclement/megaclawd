@@ -212,13 +212,35 @@ func Start(opts StartOptions) error {
 	// On Linux, we use the actual UID/GID. On Mac/Windows, Docker Desktop maps these.
 	uid, gid, username := getHostUserInfo()
 
+	// Create a per-session CLAUDE.md file on the host. This gets bind-mounted over
+	// ~/.claude/CLAUDE.md inside the container, so each session gets its own copy
+	// while the rest of ~/.claude/ (auth, settings) stays shared via the home volume.
+	sessionDir, err := os.MkdirTemp("", "megaclawd-session-*")
+	if err != nil {
+		return fmt.Errorf("creating session temp dir: %w", err)
+	}
+	defer os.RemoveAll(sessionDir)
+
+	claudeMdPath := sessionDir + "/CLAUDE.md"
+	if opts.SystemPrompt != "" {
+		if err := os.WriteFile(claudeMdPath, []byte(opts.SystemPrompt+"\n"), 0644); err != nil {
+			return fmt.Errorf("writing session CLAUDE.md: %w", err)
+		}
+	} else {
+		if err := os.WriteFile(claudeMdPath, []byte(""), 0644); err != nil {
+			return fmt.Errorf("writing session CLAUDE.md: %w", err)
+		}
+	}
+
+	homeDir := "/home/" + username
 	platform := "linux/" + opts.Arch
 	dockerArgs := []string{
 		"run", "-it",
 		"--platform", platform,
 		"--name", opts.SessionName,
 		"-v", opts.ProjectDir + ":/workspace",
-		"-v", opts.Config.HomeVolume + ":/home/" + username,
+		"-v", opts.Config.HomeVolume + ":" + homeDir,
+		"-v", claudeMdPath + ":" + homeDir + "/.claude/CLAUDE.md",
 		"-e", "DEV_UID=" + uid,
 		"-e", "DEV_GID=" + gid,
 		"-e", "DEV_USER=" + username,

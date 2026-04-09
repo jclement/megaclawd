@@ -267,6 +267,26 @@ if [[ -n "$SETUP_CMD" ]]; then
     su - "$DEV_USER" -c "cd /workspace && ${SETUP_CMD}true"
 fi
 
+# ── Capture installed mise tools for Claude context ──────────────────────
+MISE_TOOL_LIST=""
+MISE_TASK_LIST=""
+if [[ -f /workspace/.mise.toml ]] || [[ -f /workspace/.tool-versions ]] || [[ -f /workspace/mise.toml ]]; then
+    MISE_TOOL_LIST=$(su - "$DEV_USER" -c "cd /workspace && $MISE_BIN ls --current 2>/dev/null" || true)
+    MISE_TASK_LIST=$(su - "$DEV_USER" -c "cd /workspace && $MISE_BIN tasks ls 2>/dev/null" || true)
+    if [[ -n "$MISE_TOOL_LIST" ]]; then
+        echo -e "\033[1;35m▸\033[0m Mise tools installed:"
+        echo "$MISE_TOOL_LIST" | while IFS= read -r line; do
+            [[ -n "$line" ]] && echo -e "  \033[0;37m$line\033[0m"
+        done
+    fi
+    if [[ -n "$MISE_TASK_LIST" ]]; then
+        echo -e "\033[1;35m▸\033[0m Mise tasks available:"
+        echo "$MISE_TASK_LIST" | while IFS= read -r line; do
+            [[ -n "$line" ]] && echo -e "  \033[0;37m$line\033[0m"
+        done
+    fi
+fi
+
 # ── Drop privileges and launch ───────────────────────────────────────────
 export HOME="$HOME_DIR" USER="$DEV_USER" LOGNAME="$DEV_USER"
 
@@ -296,8 +316,33 @@ else
 
     if [[ -n "${MEGA_SYSTEM_PROMPT:-}" ]]; then
         echo "$MEGA_SYSTEM_PROMPT" > "$HOME_DIR/.claude/CLAUDE.md"
-        chown -R "$DEV_UID:$DEV_GID" "$HOME_DIR/.claude"
     fi
+
+    # Append mise tool/task info so Claude knows what's available
+    if [[ -n "$MISE_TOOL_LIST" || -n "$MISE_TASK_LIST" ]]; then
+        {
+            echo ""
+            echo "## Installed Tools (via mise)"
+            echo ""
+            if [[ -n "$MISE_TOOL_LIST" ]]; then
+                echo "The following tools are installed and on your PATH:"
+                echo '```'
+                echo "$MISE_TOOL_LIST"
+                echo '```'
+                echo ""
+            fi
+            if [[ -n "$MISE_TASK_LIST" ]]; then
+                echo "Available mise tasks (run with \`mise run <task>\`):"
+                echo '```'
+                echo "$MISE_TASK_LIST"
+                echo '```'
+                echo ""
+            fi
+            echo "**IMPORTANT:** Always prefer using these mise-provided tools for building, testing, linting, and formatting."
+            echo "Run \`mise ls\` to see versions. Run \`mise tasks\` to see available tasks."
+        } >> "$HOME_DIR/.claude/CLAUDE.md"
+    fi
+    chown -R "$DEV_UID:$DEV_GID" "$HOME_DIR/.claude"
 
     # ── Build claude launch command ───────────────────────────────────────
     CLAUDE_ARGS="--dangerously-skip-permissions"
