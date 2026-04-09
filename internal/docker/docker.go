@@ -414,20 +414,6 @@ func ListSessions() ([]Session, error) {
 	return sessions, nil
 }
 
-// FindSessionForProject returns any existing session for the given project dir, or nil.
-func FindSessionForProject(projectDir string) *Session {
-	sessions, err := ListSessions()
-	if err != nil {
-		return nil
-	}
-	for _, s := range sessions {
-		if s.ProjectDir == projectDir {
-			return &s
-		}
-	}
-	return nil
-}
-
 // DestroySession stops and removes a session container.
 func DestroySession(sessionName string) error {
 	stopCmd := exec.Command("docker", "stop", sessionName)

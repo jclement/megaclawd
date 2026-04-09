@@ -3,6 +3,7 @@
 package main
 
 import (
+	"bufio"
 	"fmt"
 	"math/rand"
 	"os"
@@ -187,30 +188,55 @@ func runStart(cmd *cobra.Command, args []string, w *ui.Writer) error {
 
 	w.Banner()
 
-	// ── Check for existing session in this directory ───────────────
-	// If session-altering flags are passed, always create a fresh session
 	shellMode, _ := cmd.Flags().GetBool("shell")
 	unhinged, _ := cmd.Flags().GetBool("unhinged")
 	sexy, _ := cmd.Flags().GetBool("sexy")
 	resumeID, _ := cmd.Flags().GetString("resume")
 	prompt, _ := cmd.Flags().GetString("prompt")
 	rebuild, _ := cmd.Flags().GetBool("rebuild")
-	freshSession := shellMode || unhinged || sexy || resumeID != "" || prompt != "" || rebuild
 
-	existing := docker.FindSessionForProject(projectDir)
-	if existing != nil {
-		if existing.State == "running" && !freshSession {
-			w.Info("Attaching to existing session: " + existing.Name)
-			w.Separator()
-			return docker.AttachAndWait(existing.Name)
+	// ── Check for existing sessions in this directory ────────────
+	if existing, err := docker.ListSessions(); err == nil {
+		var projectSessions []docker.Session
+		for _, s := range existing {
+			if s.ProjectDir == projectDir {
+				projectSessions = append(projectSessions, s)
+			}
 		}
-		// Destroy old session — either stopped, or new flags require fresh start
-		if existing.State == "running" {
-			w.Info("Replacing session with new flags: " + existing.Name)
-		} else {
-			w.Info("Removing stopped session: " + existing.Name)
+		if len(projectSessions) > 0 {
+			w.Warn(fmt.Sprintf("Found %d existing session(s) for this project:", len(projectSessions)))
+			for i, s := range projectSessions {
+				stateIcon := "●"
+				if s.State != "running" {
+					stateIcon = "○"
+				}
+				fmt.Fprintf(os.Stderr, "  %s[%d]%s %s %s %s(%s)%s\n",
+					ui.Bold, i+1, ui.Reset,
+					stateIcon, s.Name,
+					ui.Dim, s.State, ui.Reset)
+			}
+			fmt.Fprintf(os.Stderr, "  %s[n]%s Start a new session\n\n", ui.Bold, ui.Reset)
+			fmt.Fprintf(os.Stderr, "  Choose [1-%d/n]: ", len(projectSessions))
+
+			scanner := bufio.NewScanner(os.Stdin)
+			if scanner.Scan() {
+				choice := strings.TrimSpace(scanner.Text())
+				if choice != "" && strings.ToLower(choice) != "n" {
+					// Parse number
+					var idx int
+					if _, err := fmt.Sscanf(choice, "%d", &idx); err == nil && idx >= 1 && idx <= len(projectSessions) {
+						picked := projectSessions[idx-1]
+						if picked.State == "running" {
+							w.Info("Attaching to session: " + picked.Name)
+							w.Separator()
+							return docker.AttachAndWait(picked.Name)
+						}
+						w.Warn("Session " + picked.Name + " is not running — starting a new one")
+					}
+				}
+			}
+			w.Blank()
 		}
-		docker.DestroySession(existing.Name)
 	}
 
 	// ── Preflight ──────────────────────────────────────────────────
